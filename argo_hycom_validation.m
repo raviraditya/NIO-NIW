@@ -1,205 +1,140 @@
-% Argo-HYCOM co-location and evaluation. Produces Table S1 and Figure S2,
-% and the report that the supplement figure script reads.
+% Compares HYCOM with the Argo profiles (Table S1, Figure S2)
+% uses only good Argo data (flag 1 or 2), adjusted values when available
+% each profile is matched with HYCOM within 50 km and 3 hours
+% saves all_qc.txt (used by nike_figures_supplement.m) and ARGO_QC.mat
 
-clc; clear; close all; warning('off','all');
+clc; clear; close all;
 
-DATA_DIR = 'path/to/data';        % folder with HYCOM and ARGO subfolders
+DATA_DIR  = 'results';   % mat files from the main analysis
+ARGO_DIR  = 'data/ARGO';     % one folder per storm with the *_prof.nc files
+HYCOM_DIR = 'data/HYCOM';
+OUT_DIR   = 'results';
 
-%% config: folder holding the daily *_prof.nc files per storm
-ARGODIR = struct( ...
-  'KYARR',  fullfile(DATA_DIR,'ARGO','Kyarr'), ...
-  'AMPHAN', fullfile(DATA_DIR,'ARGO','Amp'), ...
-  'FANI',   fullfile(DATA_DIR,'ARGO','Fani'), ...
-  'TAUKTAE',fullfile(DATA_DIR,'ARGO','Tauk'));
+STORM = {'KYARR','AMPHAN','FANI','TAUKTAE'};
+AFOL  = {'Kyarr','Amphan','Fani','Tauktae'};
+HFOL  = {'Kyarr_TS3Z','Amphan_TS3Z','Fani_TS3Z','Tauktae_TS3Z'};
+DIST  = [150 300 500 Inf];   % km from the track
 
-TSDIR = struct( ...
-  'KYARR',  fullfile(DATA_DIR,'HYCOM','Kyarr_TS3Z'), ...
-  'AMPHAN', fullfile(DATA_DIR,'HYCOM','Amphan_TS3Z'), ...
-  'FANI',   fullfile(DATA_DIR,'HYCOM','Fani_TS3Z'), ...
-  'TAUKTAE',fullfile(DATA_DIR,'HYCOM','Tauktae_TS3Z'));
-
-STORMS = {'KYARR','AMPHAN','FANI','TAUKTAE'};
-OUTDIR = fullfile(DATA_DIR,'HYCOM','Validation');
-if ~exist(OUTDIR,'dir'), mkdir(OUTDIR); end
-
-MAX_KM=50; MAX_HR=3; REF_Z=5; DT_MLD=0.2;
-
-fid_all = fopen(fullfile(OUTDIR,'argo_hycom_report.txt'),'w');
-
-for si = 1:numel(STORMS)
-    storm = STORMS{si};
-    adir = ARGODIR.(storm);
-    tsdir = TSDIR.(storm);
-    fprintf('\n=== %s (individual) ===\n', storm);
-
-    %% gather daily prof files
-    pf = dir(fullfile(adir,'*_prof.nc'));
-    if isempty(pf), warning('No *_prof.nc in %s', adir); continue; end
-
-    % concatenate all profiles across days
-    juld=[]; lat=[]; lon=[]; Pc={}; Tc={}; Sc={};
-    for k=1:numel(pf)
-        fn = fullfile(pf(k).folder, pf(k).name);
-        try
-            j = ncread(fn,'JULD'); la=ncread(fn,'LATITUDE'); lo=ncread(fn,'LONGITUDE');
-            P=ncread(fn,'PRES'); T=ncread(fn,'TEMP'); S=ncread(fn,'PSAL');
-        catch ME
-            warning('skip %s : %s', pf(k).name, ME.message); continue;
-        end
-        try
-            Pa=ncread(fn,'PRES_ADJUSTED'); Ta=ncread(fn,'TEMP_ADJUSTED'); Sa=ncread(fn,'PSAL_ADJUSTED');
-            if ~all(isnan(Pa),'all')
-                P(~isnan(Pa))=Pa(~isnan(Pa)); T(~isnan(Ta))=Ta(~isnan(Ta)); S(~isnan(Sa))=Sa(~isnan(Sa));
-            end
-        catch, end
-        np = numel(j);
-        for ip=1:np
-            juld(end+1,1)=j(ip); lat(end+1,1)=la(ip); lon(end+1,1)=lo(ip); %#ok<AGROW>
-            Pc{end+1}=P(:,ip); Tc{end+1}=T(:,ip); Sc{end+1}=S(:,ip); %#ok<AGROW>
+if ~exist(OUT_DIR,'dir'), mkdir(OUT_DIR); end
+fid = fopen(fullfile(OUT_DIR,'all_qc.txt'),'w');  if fid < 0, error('cannot write in %s',OUT_DIR); end
+R = struct();
+for s = 1:4
+    V = load(fullfile(DATA_DIR,[STORM{s} '_V21.mat']),'lat_tc','lon_tc');  la0 = V.lat_tc(:);  lo0 = V.lon_tc(:);
+    [fn,tm,ti] = hycom_times(fullfile(HYCOM_DIR,HFOL{s}));
+    lon = double(ncread(fn{1},'lon'));  lat = double(ncread(fn{1},'lat'));  zh = double(ncread(fn{1},'depth'));  nz = sum(zh <= 700);  zh = zh(1:nz);  zh = zh(:);
+    p = fullfile(ARGO_DIR,AFOL{s});  d = dir(fullfile(p,'*_prof.nc'));  if isempty(d), error('no *_prof.nc in %s',p); end
+    fprintf('\n=== %s: %d Argo files, HYCOM box %.1f-%.1fN %.1f-%.1fE ===\n',STORM{s},numel(d),min(lat),max(lat),min(lon),max(lon));
+    A = [];  cnt = zeros(1,6);   % counters: matched, bad position, not primary, mode R / A / D
+    for k = 1:numel(d)
+        f = fullfile(p,d(k).name);
+        try, Q = read_argo_file(f); catch err, fprintf('  %s left out: %s\n',d(k).name,err.message);  continue; end
+        for i = 1:numel(Q.t)
+            if ~isfinite(Q.t(i)+Q.la(i)+Q.lo(i)), continue; end
+            [dt,q] = min(abs(tm-Q.t(i)));  if dt > 3/24, continue; end
+            [~,ix] = min(abs(lon-Q.lo(i)));  [~,iy] = min(abs(lat-Q.la(i)));
+            if dist_km(Q.la(i),Q.lo(i),lat(iy),lon(ix)) > 50, continue; end
+            new = nan(1,6);  m = 1+(Q.mode(i) == 'A')+2*(Q.mode(i) == 'D');
+            if m > 1, a = Q.P1(:,i);  b = Q.T1(:,i);  c = Q.S1(:,i);  g = Q.g1(:,i);  h = Q.h1(:,i);
+            else, a = Q.Pr(:,i);  b = Q.Tr(:,i);  c = Q.Sr(:,i);  g = Q.g0(:,i);  h = Q.h0(:,i); end
+            c(~h) = NaN;  o = g & isfinite(a) & isfinite(b);
+            if ~Q.pos(i), cnt(2) = cnt(2)+1; elseif ~Q.prim(i), cnt(3) = cnt(3)+1;
+            elseif sum(o) >= 5, new = compare(a(o),b(o),c(o),[],fn{q},ix,iy,ti(q),zh); end
+            if ~isfinite(new(1)), continue; end
+            cnt(1) = cnt(1)+1;  cnt(3+m) = cnt(3+m)+1;
+            A(end+1,:) = [Q.t(i) Q.la(i) Q.lo(i) min(dist_km(Q.la(i),Q.lo(i),la0,lo0)) Q.wmo(i) m new];
         end
     end
-    argo_time = datetime(1950,1,1)+days(juld);
-    nprof = numel(juld);
-    fprintf('  loaded %d profiles from %d daily files\n', nprof, numel(pf));
-    fprintf('  Argo time range: %s to %s\n', datestr(min(argo_time)), datestr(max(argo_time)));
-
-    %% index HYCOM TS3Z
-    [tsf,tst,tsi] = index_ts_dir(tsdir);
-    if isempty(tsf), warning('No TS3Z in %s', tsdir); continue; end
-    fn0=tsf{1}; lon_g=ncread(fn0,'lon'); lat_g=ncread(fn0,'lat'); depth=ncread(fn0,'depth');
-    idz=find(depth<=700); zc=depth(idz); nz=numel(zc);
-    hmin=min(tst); hmax=max(tst);
-
-    %% match
-    rows=[];
-    for ip=1:nprof
-        tp=argo_time(ip); la=lat(ip); lo=lon(ip);
-        if isnat(tp)||~isfinite(la)||~isfinite(lo), continue; end
-        if tp<hmin-hours(MAX_HR)||tp>hmax+hours(MAX_HR), continue; end
-        [dth,ki]=min(abs(tst-tp)); if dth>hours(MAX_HR), continue; end
-        fn=tsf{ki}; tt=tsi(ki);
-        [~,ilon]=min(abs(lon_g-lo)); [~,ilat]=min(abs(lat_g-la));
-        if haversine(la,lo,lat_g(ilat),lon_g(ilon))>MAX_KM, continue; end
-
-        pa=Pc{ip}; ta=Tc{ip}; sa=Sc{ip};
-        good=isfinite(pa)&isfinite(ta)&isfinite(sa);
-        if sum(good)<5, continue; end
-        pa=pa(good); ta=ta(good); sa=sa(good);
-        [pa,o]=sort(pa); ta=ta(o); sa=sa(o);
-        [pa,iu]=unique(pa,'stable'); ta=ta(iu); sa=sa(iu);
-        if numel(pa)<5 || min(pa)>15, continue; end
-        T5a=interp1(pa,ta,REF_Z,'linear',NaN); S5a=interp1(pa,sa,REF_Z,'linear',NaN);
-        MLDa=mld_temp(pa,ta,REF_Z,DT_MLD);
-
-        try
-            th=squeeze(ncread(fn,'water_temp',[ilon ilat idz(1) tt],[1 1 nz 1]));
-            sh=squeeze(ncread(fn,'salinity',  [ilon ilat idz(1) tt],[1 1 nz 1]));
-        catch, continue; end
-        gh=isfinite(th)&isfinite(sh); if sum(gh)<5, continue; end
-        zh=zc(gh); th=th(gh); sh=sh(gh);
-        [zh,iu]=unique(zh,'stable'); th=th(iu); sh=sh(iu);
-        T5h=interp1(zh,th,REF_Z,'linear',NaN); S5h=interp1(zh,sh,REF_Z,'linear',NaN);
-        MLDh=mld_temp(zh,th,REF_Z,DT_MLD);
-
-        if ~isfinite(T5a)||~isfinite(T5h), continue; end
-        % reject nonphysical surface values (tropical NIO: T 10-35 C, S 25-40 psu)
-        if T5a<10||T5a>35||T5h<10||T5h>35, continue; end
-        if isfinite(S5a) && (S5a<25||S5a>40), S5a=NaN; end
-        if isfinite(S5h) && (S5h<25||S5h>40), S5h=NaN; end
-
-        % --- deep-profile correlation over 50-500 m (T and S) ---
-        zg = (50:10:500)';
-        Ta_i = interp1(pa,ta,zg,'linear',NaN);   Sa_i = interp1(pa,sa,zg,'linear',NaN);
-        Th_i = interp1(zh,th,zg,'linear',NaN);    Sh_i = interp1(zh,sh,zg,'linear',NaN);
-        rT_deep = pair_corr(Ta_i,Th_i);
-        rS_deep = pair_corr(Sa_i,Sh_i);
-
-        rows=[rows; T5a T5h S5a S5h MLDa MLDh la lo rT_deep rS_deep]; %#ok<AGROW>
+    fprintf('  left out: %d bad position or date, %d not primary sampling. Kept by mode: R %d, A %d, D %d\n',cnt(2:6));
+    fprintf('  km from track | T: n bias RMSE r | S: n bias RMSE r median | layer: n bias RMSE r | floats\n');
+    for q = 1:numel(DIST)
+        o = A(:,4) <= DIST(q);  x = stats(A(o,7:12));  w = numel(unique(A(o,5)));
+        fprintf('  %8.0f | %4d %+.3f %.3f %.2f | %4d %+.3f %.3f %.2f %+.3f | %4d %+.2f %.2f %.2f | %d\n',DIST(q),x,w);
     end
-    n=size(rows,1);
-    fprintf('  matched %d profiles\n', n);
+    B = A;
+    fprintf(fid,'HYCOM vs ARGO FULL VALIDATION REPORT\nCyclone %s\n\nPER-PROFILE COLOCATION TABLE\n%s\n',STORM{s},repmat('-',1,110));
+    fprintf(fid,'%-4s %-8s %-9s %-10s %-9s %-5s %-8s %-8s %-8s %-8s %-8s %-8s\n','idx','lat','lon','wmo','trackkm','mode','T5a','T5h','S5a','S5h','MLDa','MLDh');
+    for i = 1:size(B,1), fprintf(fid,'%-4d %-8.3f %-9.3f %-10.0f %-9.1f %-5d %-8.3f %-8.3f %-8.3f %-8.3f %-8.2f %-8.2f\n',i,B(i,[2 3 5 4 6 7:12])); end
+    fprintf(fid,'%s\nOUTPUT FILES\n\n',repmat('-',1,110));
+    R.(STORM{s}) = A;
+end
+fclose(fid);
+COLS = {'time','lat','lon','km_from_track','wmo','mode_1R_2A_3D','T5a','T5h','S5a','S5h','MLDa','MLDh'};
+save(fullfile(OUT_DIR,'ARGO_QC.mat'),'R','COLS','DIST');
+fprintf('\nSaved ARGO_QC.mat and all_qc.txt in %s\n',OUT_DIR);
 
-    %% write block
-    fprintf(fid_all,'HYCOM vs ARGO FULL VALIDATION REPORT\n');
-    fprintf(fid_all,'Cyclone %s\n\n', storm);
-    fprintf(fid_all,'PER-PROFILE COLOCATION TABLE\n');
-    fprintf(fid_all,'%s\n', repmat('-',1,110));
-    fprintf(fid_all,'%-4s %-8s %-9s %-8s %-9s %-5s %-8s %-8s %-8s %-8s %-8s %-8s\n', ...
-        'idx','lat','lon','dt_h','dist','qc','T5a','T5h','S5a','S5h','MLDa','MLDh');
-    for r=1:n
-        fprintf(fid_all,'%-4d %-8.3f %-9.3f %-8.2f %-9.2f %-5d %-8.3f %-8.3f %-8.3f %-8.3f %-8.2f %-8.2f\n', ...
-            r, rows(r,7),rows(r,8),0,0, 1, rows(r,1),rows(r,2),rows(r,3),rows(r,4),rows(r,5),rows(r,6));
-    end
-    fprintf(fid_all,'%s\n', repmat('-',1,110));
-    fprintf(fid_all,'OUTPUT FILES\n\n');
-
-    %% stats
-    if n>0
-        okT=isfinite(rows(:,1))&isfinite(rows(:,2));
-        okS=isfinite(rows(:,3))&isfinite(rows(:,4));
-        okM=isfinite(rows(:,5))&isfinite(rows(:,6));
-        Tb=mean(rows(okT,2)-rows(okT,1)); Tr=sqrt(mean((rows(okT,2)-rows(okT,1)).^2));
-        if sum(okT)>2, ccT=corrcoef(rows(okT,1),rows(okT,2)); TR=ccT(1,2); else, TR=NaN; end
-        Sb=mean(rows(okS,4)-rows(okS,3)); Sr=sqrt(mean((rows(okS,4)-rows(okS,3)).^2));
-        if sum(okS)>2, ccS=corrcoef(rows(okS,3),rows(okS,4)); SR=ccS(1,2); else, SR=NaN; end
-        Mb=mean(rows(okM,6)-rows(okM,5)); Mr_rmse=sqrt(mean((rows(okM,6)-rows(okM,5)).^2));
-        if sum(okM)>2, cc=corrcoef(rows(okM,5),rows(okM,6)); Mr=cc(1,2); else, Mr=NaN; end
-        % deep 50-500 m correlations (columns 9,10)
-        rTd = mean(rows(isfinite(rows(:,9)),9),'omitnan');
-        rSd = mean(rows(isfinite(rows(:,10)),10),'omitnan');
-        fprintf('  T: bias %+.2f RMSE %.2f R %.2f | S: bias %+.2f RMSE %.2f R %.2f | MLD: bias %+.1f R %.2f | deep rT %.2f rS %.2f\n', ...
-            Tb,Tr,TR, Sb,Sr,SR, Mb,Mr, rTd,rSd);
-    else
-    end
-    save(fullfile(OUTDIR,[storm '_coloc_indiv.mat']),'rows');
+%% functions
+function Q = read_argo_file(f)
+    g = @(v) double(ncread(f,v));  Q.t = g('JULD')+datenum(1950,1,1);  Q.la = g('LATITUDE');  Q.lo = g('LONGITUDE');  n = numel(Q.t);
+    Q.Pr = g('PRES');  Q.Tr = g('TEMP');  Q.Sr = g('PSAL');  sz = size(Q.Pr);
+    try, Q.P1 = g('PRES_ADJUSTED');  Q.T1 = g('TEMP_ADJUSTED');  Q.S1 = g('PSAL_ADJUSTED'); catch, Q.P1 = nan(sz);  Q.T1 = Q.P1;  Q.S1 = Q.P1; end
+    a = good(f,'PRES_QC',sz) & good(f,'TEMP_QC',sz);  Q.g0 = a;  Q.h0 = a & good(f,'PSAL_QC',sz);
+    a = good(f,'PRES_ADJUSTED_QC',sz) & good(f,'TEMP_ADJUSTED_QC',sz);  Q.g1 = a;  Q.h1 = a & good(f,'PSAL_ADJUSTED_QC',sz);
+    a = good(f,'POSITION_QC',[n 1]) & good(f,'JULD_QC',[n 1]);  Q.pos = a;
+    m = ncread(f,'DATA_MODE');  Q.mode = m(:);
+    Q.prim = true(n,1);  Q.wmo = nan(n,1);
+    try, c = ncread(f,'VERTICAL_SAMPLING_SCHEME');  if size(c,2) ~= n, c = c.'; end
+        for i = 1:n, x = strtrim(c(:,i).');  x = x(x ~= char(0));  Q.prim(i) = isempty(x) || strncmpi(x,'Primary',7); end
+    catch, end
+    try, c = ncread(f,'PLATFORM_NUMBER');  if size(c,2) ~= n, c = c.'; end
+        for i = 1:n, Q.wmo(i) = str2double(strtrim(c(:,i).')); end
+    catch, end
 end
 
-fprintf('\n=== DONE (individual) ===\n');
-fprintf('Compare TableS1_stats_indiv.txt against TableS1_stats.txt (merged).\n');
-function [files,times,tidx]=index_ts_dir(tsdir)
-    files={}; times=datetime.empty(0,1); tidx=[];
-    d=dir(fullfile(tsdir,'*.nc'));
-    for i=1:numel(d)
-        fn=fullfile(d(i).folder,d(i).name);
-        try, tv=ncread(fn,'time'); catch, continue; end
-        info=ncinfo(fn,'time'); un='';
-        for a=1:numel(info.Attributes), if strcmpi(info.Attributes(a).Name,'units'), un=info.Attributes(a).Value; end, end
-        tok=regexp(un,'hours since\s+([\d\-]+)[ T]([\d:]+)','tokens','once');
-        if isempty(tok)
-            tok=regexp(un,'hours since\s+([\d\-]+)','tokens','once'); if isempty(tok), continue; end
-            t0=datetime(tok{1},'InputFormat','yyyy-MM-dd');
-        else
-            t0=datetime([tok{1} ' ' tok{2}],'InputFormat','yyyy-MM-dd HH:mm:ss');
-        end
-        tt=t0+hours(double(tv(:))); n=numel(tt);
-        times=[times;tt]; files=[files;repmat({fn},n,1)]; tidx=[tidx;(1:n)'];
-    end
-    [times,o]=sort(times); files=files(o); tidx=tidx(o);
-end
-function km=haversine(lat1,lon1,lat2,lon2)
-    R=6371; dlat=deg2rad(lat2-lat1); dlon=deg2rad(lon2-lon1);
-    a=sin(dlat/2).^2+cosd(lat1).*cosd(lat2).*sin(dlon/2).^2;
-    km=R*2*atan2(sqrt(a),sqrt(1-a));
-end
-function mld=mld_temp(z,T,zref,dT)
-    mld=NaN; z=z(:); T=T(:); [z,o]=sort(z); T=T(o);
-    [z,iu]=unique(z,'stable'); T=T(iu);
-    if numel(z)<3, return; end
-    Tref=interp1(z,T,zref,'linear',NaN); if ~isfinite(Tref), return; end
-    below=z>=zref; zz=z(below); TT=T(below);
-    idx=find(abs(TT-Tref)>=dT,1,'first');
-    if isempty(idx), mld=max(zz); return; end
-    if idx==1, mld=zz(1); return; end
-    d1=abs(TT(idx-1)-Tref); d2=abs(TT(idx)-Tref);
-    if d2==d1, mld=zz(idx); else, mld=zz(idx-1)+(zz(idx)-zz(idx-1))*(dT-d1)/(d2-d1); end
+function g = good(f,v,sz)
+    c = ncread(f,v);  g = c == '1' | c == '2';  g = reshape(g,sz);
 end
 
-function r = pair_corr(a,b)
-    % correlation of two profiles over their common finite depths
-    r = NaN;
-    ok = isfinite(a) & isfinite(b);
-    if sum(ok) >= 4
-        c = corrcoef(a(ok), b(ok));
-        r = c(1,2);
+function [r,H] = compare(p,t,s,H,f,ix,iy,it,zh)
+% T and S at 5 m and the isothermal layer depth, for Argo and HYCOM
+    r = nan(1,6);  [p,o] = sort(p);  t = t(o);  s = s(o);  [p,o] = unique(p);  t = t(o);  s = s(o);
+    if numel(p) < 5 || p(1) > 15, return; end
+    T = interp1(p,t,5);  if ~isfinite(T) || T < 10 || T > 35, return; end
+    if isempty(H)
+        n = numel(zh);  a = double(ncread(f,'water_temp',[ix iy 1 it],[1 1 n 1]));  b = double(ncread(f,'salinity',[ix iy 1 it],[1 1 n 1]));
+        H = [zh a(:) b(:)];  H = H(isfinite(a(:)) & isfinite(b(:)),:);
     end
+    if size(H,1) < 5, return; end
+    Th = interp1(H(:,1),H(:,2),5);  if ~isfinite(Th) || Th < 10 || Th > 35, return; end
+    o = isfinite(s);  S = NaN;  if sum(o) > 1, S = interp1(p(o),s(o),5); end
+    Sh = interp1(H(:,1),H(:,3),5);  if S < 25 || S > 40, S = NaN; end, if Sh < 25 || Sh > 40, Sh = NaN; end
+    r = [T Th S Sh layer_depth(p,t) layer_depth(H(:,1),H(:,2))];
+end
+
+function d = layer_depth(z,T)
+% depth where T is 0.2 C different from T at 5 m
+    d = NaN;  if numel(z) < 3, return; end
+    R = interp1(z,T,5);  if ~isfinite(R), return; end
+    o = z >= 5;  z = z(o);  e = abs(T(o)-R);  k = find(e >= 0.2,1);
+    if isempty(k), d = max(z); elseif k == 1, d = z(1); elseif e(k) == e(k-1), d = z(k);
+    else, d = z(k-1)+(z(k)-z(k-1))*(0.2-e(k-1))/(e(k)-e(k-1)); end
+end
+
+function x = stats(A)
+% n, bias, rmse, correlation (and median difference for salinity)
+    x = [];
+    for q = 1:3
+        a = A(:,2*q-1);  b = A(:,2*q);  o = isfinite(a) & isfinite(b);  a = a(o);  e = b(o)-a;  r = NaN;
+        if numel(a) > 2, c = corrcoef(a,b(o));  r = c(1,2); end
+        x = [x numel(a) mean(e) sqrt(mean(e.^2)) r];
+        if q == 2, x = [x median(e)]; end
+    end
+end
+
+function d = dist_km(a,o,A,O)
+    q = sind((A-a)/2).^2+cosd(a).*cosd(A).*sind((O-o)/2).^2;  d = 2*6371*asin(min(1,sqrt(q)));
+end
+
+function [fn,tm,ti] = hycom_times(p)
+    d = dir(fullfile(p,'*.nc'));  fn = {};  tm = [];  ti = [];
+    if isempty(d), error('no .nc files in %s',p); end
+    for i = 1:numel(d)
+        f = fullfile(p,d(i).name);
+        try, v = double(ncread(f,'time'));  u = ncreadatt(f,'time','units'); catch, continue; end
+        c = regexp(u,'hours since\s+(\d+)-(\d+)-(\d+)(?:[ T](\d+):(\d+))?','tokens','once');
+        if isempty(c), fprintf('  %s left out, time in "%s"\n',d(i).name,u);  continue; end
+        n = str2double(c);  n(~isfinite(n)) = 0;  n(end+1:5) = 0;
+        v = datenum(n(1),n(2),n(3),n(4),n(5),0)+v(:)/24;
+        tm = [tm; v];  ti = [ti; (1:numel(v)).'];  fn = [fn; repmat({f},numel(v),1)];
+    end
+    [tm,o] = sort(tm);  ti = ti(o);  fn = fn(o);
 end

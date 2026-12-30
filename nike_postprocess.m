@@ -1,316 +1,132 @@
-% Post-processing: reads the *.mat files and writes the per-cyclone
-% summary statistics used in Tables 2 and 3. Run after the main analysis.
+% Gets the numbers for Tables 2, 3 and S2 from the mat files
+% run nike_main_analysis.m before this
+% (sea level rows of Table S2 come from nike_sla_environment.m)
 
-clc; clear; close all; warning('off','all');
+clc; clear; close all;
 
+DATA_DIR = 'results';
+STORM    = {'KYARR','AMPHAN','FANI','TAUKTAE'};
 
-%% RUN ALL STORMS
-% Processes every storm in one run. To do a single storm instead,
-% set STORM_LIST = {'AMPHAN'};
-STORM_LIST = {'KYARR','AMPHAN','FANI','TAUKTAE'};
-
-for iSTORM = 1:numel(STORM_LIST)
-    STORM_ID = STORM_LIST{iSTORM};
-
-    % clear per-storm workspace so nothing leaks between storms
-    clearvars -except STORM_LIST iSTORM STORM_ID
-
-    cfg = get_post_config(STORM_ID);
-
-    fprintf('\n============================================================\n');
-    fprintf(' UNIFIED CYCLONE POST-PROCESSING v7 — STORM: %s\n', cfg.name);
-    fprintf('============================================================\n\n');
-
-    if ~isfile(cfg.mat_file)
-        error('Main output not found: %s\n  Run Main_combined_v7_FINAL.m first.', cfg.mat_file);
+% these three are extra files, rows that need them are NaN if they are not there
+Rm = try_load(DATA_DIR,'RMAX_WDR.mat');  Ro = try_load(DATA_DIR,'ROTARY_CELLS.mat');
+N = {};  X = [];
+for s = 1:4
+    S = load(find_file(DATA_DIR,[STORM{s} '_V21.mat']));  V = try_load(DATA_DIR,[STORM{s} '_vertprop.mat']);
+    z = S.z(:);  nt = numel(S.MLD_m);  r = {};
+    Ec = S.NIKE_coherent_z_save;  Eb = S.NIKE_band_z_save;  Ew = S.NIKE_broadband_z_save;  ml = S.MLD_m(:);
+    c = nan(nt,3);  d = c;   % whole column (c) and below the mixed layer (d): fit, band, windowed
+    for i = 1:nt
+        if ~isfinite(ml(i)), continue; end
+        c(i,:) = [layer(z,Ec(i,:),0,700) layer(z,Eb(i,:),0,700) layer(z,Ew(i,:),0,700)];
+        d(i,:) = [layer(z,Ec(i,:),ml(i),700) layer(z,Eb(i,:),ml(i),700) NaN];
     end
-    S  = load(cfg.mat_file);
-    z  = S.z(:);
-    nz = numel(z);
-    nt = numel(S.time_tc);
-    rho0 = 1025;
+    k = c(:,1) > 0;  kb = c(:,2) > 0;
 
-    %% DERIVED STORAGE
-    Frac_NIKE_below_MLD    = nan(nt,1);
-    NIW_Penetration_Frac   = nan(nt,1);   % deep coherent / total broadband
-    Centroid_MLD_diff_m    = nan(nt,1);
-    Penetration_Efficiency = nan(nt,1);
-    NIW_Penetration_right  = nan(nt,1);
-    NIW_Penetration_left   = nan(nt,1);
-    Asymmetry_Class        = strings(nt,1);
-    isStrongLC             = false(nt,1);
-    isWeakLC               = false(nt,1);
-    WindPower_SpinUpTime_h = nan(nt,1);
-    WindPower_neg_flag     = false(nt,1);
-    Horiz_wavenumber_perkm = nan(nt,1);
-    BLT_flag_barrier       = false(nt,1);
+    % table 2
+    p1 = S.WindPower_NI_Wm2(:);  p2 = S.WindPower_NIband_Wm2(:);
+    w = [last(S.WindWork_signed_Jm2) last(S.WindWork_band_signed_Jm2) last(S.WindWork_pos_Jm2) last(S.WindWork_band_pos_Jm2)]/1e3;
+    pk = [max(S.NIKE_coherent_Jm2) max(S.NIKE_band_Jm2) max(S.NIKE_broadband_Jm2)]/1e3;
+    a = fin(S.phase_tau_uI_deg);  b = fin(S.phase_tau_uIband_deg);
+    r = add(r,'Mean wind stress (N m-2)',mn(S.WindStress_Nm2));
+    r = add(r,'Mean tau.uI, fit (W m-2)',mn(p1));                    r = add(r,'Mean tau.uI, band (W m-2)',mn(p2));
+    r = add(r,'Wind work signed, fit (kJ m-2)',w(1));                r = add(r,'Wind work signed, band (kJ m-2)',w(2));
+    r = add(r,'Wind work positive only, fit (kJ m-2)',w(3));         r = add(r,'Wind work positive only, band (kJ m-2)',w(4));
+    r = add(r,'Retention, fit (%)',100*w(1)/w(3));                   r = add(r,'Retention, band (%)',100*w(2)/w(4));
+    r = add(r,'Median phase, fit (deg)',median(a));                  r = add(r,'Median phase, band (deg)',median(b));
+    r = add(r,'Within 45 deg, fit (%)',100*mean(abs(a) < 45));       r = add(r,'Within 45 deg, band (%)',100*mean(abs(b) < 45));
+    v = NaN;  if ~isempty(Rm), v = median(fin(Rm.OUT.(STORM{s}).S)); end
+    r = add(r,'Median S',v);
+    r = add(r,'Peak NIKE, fit (kJ m-2)',pk(1));  r = add(r,'Peak NIKE, band (kJ m-2)',pk(2));  r = add(r,'Peak windowed KE (kJ m-2)',pk(3));
+    r = add(r,'Near-inertial share of windowed KE',share(S));
+    r = add(r,'Mean coherent fraction',mn(S.Coherence_Ratio));
+    r = add(r,'Fit / band-passed energy',mn(S.NIKE_cohx_Jm2)/mn(S.NIKE_band_Jm2));
+    r = add(r,'Mean surface uI, fit (m s-1)',mn(S.uI_amp_surf));     r = add(r,'Mean surface uI, band (m s-1)',mn(S.uIband_amp_surf));
+    r = add(r,'Below mixed layer, fit (%)',100*mn(d(k,1)./c(k,1)));  r = add(r,'Below mixed layer, band (%)',100*mn(d(kb,2)./c(kb,2)));
+    r = add(r,'Penetration ratio P',mn(d(k,1)./c(k,3)));
+    p = tmean(Ec);  r = add(r,'Below 200 m, fit (%)',100*layer(z,p,200,700)/layer(z,p,0,700));
+    p = tmean(Eb);  r = add(r,'Below 200 m, band (%)',100*layer(z,p,200,700)/layer(z,p,0,700));
+    v = NaN;  if ~isempty(V), v = 2*pi/abs(median(fin(V.mslopes))); end
+    r = add(r,'Vertical wavelength (m), not used for Tauktae',v);
+    r = add(r,'Peak NIKE / signed wind work, fit',pk(1)/w(1));       r = add(r,'Peak NIKE / signed wind work, band',pk(2)/w(2));
 
-    %% PER-TIMESTEP LOOP
-    for it = 1:nt
-        MLD_it = S.MLD_m(it);
-        if isnan(MLD_it), continue; end
+    % table 3
+    m = fin(ml);  m0 = median(m(1:5));  bl = fin(S.BLT_m);  ri = fin(S.Ri_min_100m);  ar = fin(S.Asymmetry_Ratio);
+    r = add(r,'Mean mixed layer (m)',mean(m));  r = add(r,'Pre-storm mixed layer (m)',m0);
+    r = add(r,'Maximum mixed layer, steps with energy (m)',max(ml(c(:,1) > 0.01*max(c(:,1)))));
+    r = add(r,'Mean barrier layer (m)',mean(bl));                    r = add(r,'Barrier layer > 5 m (%)',100*mean(bl > 5));
+    r = add(r,'Median 5th-percentile Ri',median(ri));                r = add(r,'Ri < 0.25 (%)',100*mean(ri < 0.25));
+    f0 = NaN;  q0 = NaN;  f2 = NaN;  q2 = NaN;
+    if ~isempty(Ro), [f0,q0] = rotary(Ro,STORM{s},0);  [f2,q2] = rotary(Ro,STORM{s},200); end
+    r = add(r,'Clockwise peak at the surface (f)',f0);  r = add(r,'Rotary coefficient, surface',q0);  r = add(r,'Rotary coefficient, 200 m',q2);
+    r = add(r,'Median right/left ratio',median(ar));                 r = add(r,'Right-biased (%)',100*mean(ar >= 1.5));
+    r = add(r,'Ratio of the mean stresses, right/left',mn(S.WindStress_right_Nm2)/mn(S.WindStress_left_Nm2));
+    r = add(r,'Right/left ratio of the mean column energies',mn(S.NIKE_coherent_right_Jm2)/mn(S.NIKE_coherent_left_Jm2));
+    r = add(r,'Mean |vorticity|/f',mn(abs(S.zeta_save(:))./abs(S.f_tc(:))));  r = add(r,'Mean strain rate (1e-6 s-1)',1e6*mn(S.strain_rate));
 
-        Ecoh = S.NIKE_coherent_Jm2(it);
-        Ebrd = S.NIKE_broadband_Jm2(it);
-        if isnan(Ecoh) || Ecoh <= 0, continue; end
+    % table S2
+    r = add(r,'Peak wind stress (N m-2)',max(S.WindStress_Nm2));     r = add(r,'Timesteps with negative power',sum(p1 < 0));
+    r = add(r,'  out of',sum(isfinite(p1)));
+    r = add(r,'Mean NIKE above the mixed layer, fit (kJ m-2)',mn(c(k,1)-d(k,1))/1e3);   r = add(r,'  band',mn(c(kb,2)-d(kb,2))/1e3);
+    r = add(r,'Mean NIKE below the mixed layer, fit (kJ m-2)',mn(d(k,1))/1e3);          r = add(r,'  band',mn(d(kb,2))/1e3);
+    r = add(r,'Mean centroid depth (m)',mn(S.NIKE_centroid_m(k)));   r = add(r,'Mean isothermal layer (m)',mn(S.ILD_m));
+    r = add(r,'Mean Langmuir number',mn(S.La_t));                    r = add(r,'Clockwise peak at 200 m (f)',f2);
+    r = add(r,'Left-biased (%)',100*mean(ar <= 0.67));               r = add(r,'Mean effective f / f',mn(S.f_eff(:)./S.f_tc(:)));
+    r = add(r,'Mean SST (C)',mn(S.SST_C));                           r = add(r,'Mean heat content (kJ cm-2)',mn(S.OHC_Jm2)/1e7);
+    r = add(r,'Median horizontal wavelength (km)',median(fin(S.lam_h_km)));
+    N = r(:,1);  X(:,s) = cell2mat(r(:,2));
+end
 
-        % ---- penetration ----
-        if isfinite(S.NIKE_below_MLD_Jm2(it))
-            Frac_NIKE_below_MLD(it) = S.NIKE_below_MLD_Jm2(it) / (Ecoh + eps);
-        end
-        if isfinite(Ebrd) && Ebrd > 0 && isfinite(S.NIKE_below_MLD_Jm2(it))
-            NIW_Penetration_Frac(it) = S.NIKE_below_MLD_Jm2(it) / (Ebrd + eps);
-        end
+fid = fopen(fullfile(DATA_DIR,'TABLE_VALUES.txt'),'w');
+for f = [1 fid]
+    fprintf(f,'\n%-48s%10s%10s%10s%10s\n','',STORM{:});
+    for i = 1:numel(N), fprintf(f,'%-48s%10.4g%10.4g%10.4g%10.4g\n',N{i},X(i,:)); end
+end
+fclose(fid);
 
-        Centroid_MLD_diff_m(it)    = S.NIKE_centroid_m(it) - MLD_it;
-        Penetration_Efficiency(it) = max(-2, min(2, Centroid_MLD_diff_m(it)/(MLD_it+eps)));
+%% functions
+function r = add(r,name,v), r(end+1,:) = {name,v}; end
+function x = fin(x),  x = double(x(isfinite(x)));  x = x(:); end
+function m = mn(x),   x = x(isfinite(x));  m = sum(double(x))/numel(x); end
+function v = last(x), x = x(isfinite(x));  v = x(end); end
+function p = tmean(E), p = nan(1,size(E,2));  for i = 1:numel(p), p(i) = mn(E(:,i)); end, end
 
-        % ---- right/left deep penetration (from saved deep integrals) ----
-        if isfinite(S.NIKE_deep_right_Jm2(it)) && isfinite(S.NIKE_coherent_right_Jm2(it)) ...
-                && S.NIKE_coherent_right_Jm2(it) > 0
-            NIW_Penetration_right(it) = S.NIKE_deep_right_Jm2(it) / S.NIKE_coherent_right_Jm2(it);
-        end
-        if isfinite(S.NIKE_deep_left_Jm2(it)) && isfinite(S.NIKE_coherent_left_Jm2(it)) ...
-                && S.NIKE_coherent_left_Jm2(it) > 0
-            NIW_Penetration_left(it) = S.NIKE_deep_left_Jm2(it) / S.NIKE_coherent_left_Jm2(it);
-        end
+function s = layer(z,p,a,b)
+% integral of the profile from depth a to depth b
+    p = p(:);  g = isfinite(p);  s = NaN;  if sum(g) < 2, return; end
+    z = z(g);  p = p(g);  b = min(b,z(end));  s = 0;  if b <= a, return; end
+    x = [a; z(z > a & z < b); b];  s = trapz(x,interp1(z,p,x));
+end
 
-        % ---- Langmuir ----
-        if isfinite(S.La_t(it))
-            isStrongLC(it) = S.La_t(it) < 0.35;
-            isWeakLC(it)   = S.La_t(it) > 0.70;
-        end
-
-        % ---- spin-up time = coherent NIKE / positive NI wind power ----
-        wp = S.WindPower_NI_Wm2(it);
-        if isfinite(wp)
-            if wp < 0, WindPower_neg_flag(it) = true; end
-            if wp > 0
-                WindPower_SpinUpTime_h(it) = Ecoh / wp / 3600;
-            end
-        end
-
-        % ---- barrier layer flag ----
-        if isfinite(S.BLT_m(it)) && S.BLT_m(it) > 5
-            BLT_flag_barrier(it) = true;
-        end
-
-        % ---- asymmetry classification ----
-        ar = S.Asymmetry_Ratio(it);
-        if isfinite(ar)
-            if     ar >= 1.50,                 Asymmetry_Class(it) = "right-bias";
-            elseif ar >= 1.18 && ar < 1.50,    Asymmetry_Class(it) = "transitional";
-            elseif ar >= 0.85 && ar < 1.18,    Asymmetry_Class(it) = "symmetric";
-            elseif ar >  0.67 && ar < 0.85,    Asymmetry_Class(it) = "transitional";
-            else,                              Asymmetry_Class(it) = "left-bias";
-            end
-        else
-            Asymmetry_Class(it) = "undefined";
-        end
+function v = share(S)
+% near-inertial part of the surface current variance, median over 96 h windows
+    i0 = ceil(size(S.u_surf_save,2)/2);  U = [S.u_surf_save(:,i0) S.v_surf_save(:,i0)];  g = all(isfinite(U),2);  n = size(U,1);  t = (1:n).';
+    q = min(max(t,find(g,1)),find(g,1,'last'));
+    U = interp1(t(g),U(g,:),q);  fc = abs(mn(S.f_tc))*86400/(2*pi);
+    [b,a] = butter(2,S.BAND(:).'*fc/4,'bandpass');  B = filtfilt(b,a,detrend(U));  r = nan(n,1);
+    for i = 17:n-16
+        w = i-16:i+16;  if sum(g(w)) < 0.75*33, continue; end
+        x = detrend(U(w,:));  r(i) = sum(sum(B(w,:).^2))/sum(sum(x.^2));
     end
+    v = median(r(isfinite(r)));
+end
 
-    %% horizontal wavenumber from along-track coherent NIKE
-    % k_h ~ 2*pi / (2 * distance between successive NIKE maxima along track)
-    % Estimated once from the along-track structure, assigned per segment.
-    lat = S.lat_tc; lon = S.lon_tc;
-    seg_km = zeros(nt,1);
-    for it = 2:nt
-        seg_km(it) = distdim(distance(lat(it-1),lon(it-1),lat(it),lon(it)),'deg','km');
-    end
-    cumdist = cumsum(seg_km);
-    nk = S.NIKE_coherent_Jm2;
-    good = isfinite(nk) & isfinite(cumdist);
-    if sum(good) > 8
-        xg = cumdist(good);  yg = nk(good);
-        [xg, iu] = unique(xg, 'stable');  yg = yg(iu);   % drop repeated positions
-        [xg, is] = sort(xg);              yg = yg(is);   % enforce increasing x
-        locs = [];
-        for jj = 2:numel(yg)-1
-            if yg(jj) > yg(jj-1) && yg(jj) >= yg(jj+1)
-                locs(end+1,1) = xg(jj); %#ok<AGROW>
-            end
-        end
-        if numel(locs) >= 2
-            d = diff(locs);
-            d = d(d > 0);
-            if ~isempty(d)
-                lam_h = 2*mean(d);                 % km, crude
-                Horiz_wavenumber_perkm(:) = 2*pi/max(lam_h,eps);
-            end
-        end
-    end
+function [f,q] = rotary(R,name,lev)
+% clockwise peak and rotary coefficient (0.7f to 1.5f) after the storm
+    nu = double(R.NU(:));  A = R.R.(name);  k = find(double(R.LEVELS(:)) == lev);
+    c = col(A.CWA,k,numel(nu));  e = col(A.CCA,k,numel(nu));
+    w = find(nu >= 0.5 & nu <= 2);  [~,i] = max(c(w));  f = nu(w(i));
+    w = nu >= 0.7-1e-9 & nu <= 1.5+1e-9;  a = trapz(nu(w),c(w));  b = trapz(nu(w),e(w));  q = (a-b)/(a+b);
+end
 
-    %% TRACK-LEVEL STATISTICS
-    st = struct();
-    grab = @(x) x(isfinite(x));
-    lastfin = @(x) x(find(isfinite(x),1,'last'));
-    st.peak_NIKE_coh_kJ   = max(S.NIKE_coherent_Jm2)/1000;
-    st.peak_NIKE_brd_kJ   = max(S.NIKE_broadband_Jm2)/1000;
-    st.mean_NIKE_coh_kJ   = mean(grab(S.NIKE_coherent_Jm2))/1000;
-    st.baseline_kJ        = S.NIKE_base_col/1000;
-    st.mean_coh_ratio     = mean(grab(S.Coherence_Ratio));
-    st.mean_MLD           = mean(grab(S.MLD_m));
-    % [P4] Mixed-layer deepening (R1 comment 5). Pre-storm value is the median
-    % of the first five valid timesteps; the maximum is taken over the record.
-    % Reported in Table 2, so it must come from the committed code rather than
-    % from an ad-hoc script -- the Open Research statement claims as much.
-    mld_v                 = S.MLD_m(isfinite(S.MLD_m));
-    st.MLD_prestorm       = median(mld_v(1:min(5,numel(mld_v))));
-    st.MLD_max            = max(mld_v);
-    [~, i_pk]             = max(S.NIKE_coherent_Jm2);
-    st.MLD_at_NIKEpeak    = S.MLD_m(i_pk);
-    st.MLD_deepening_m    = st.MLD_max - st.MLD_prestorm;
-    st.MLD_deepening_pct  = 100*st.MLD_deepening_m/max(st.MLD_prestorm,eps);
-    st.NI_share_median    = NaN;
-    if isfield(S,'u_surf_save') && isfield(S,'f_tc')
-        i0 = ceil(size(S.u_surf_save,2)/2);
-        us = S.u_surf_save(:,i0); vs = S.v_surf_save(:,i0);
-        gd = isfinite(us) & isfinite(vs);
-        % Need enough rows for one centred 96-h window (2*hw+1) plus a margin,
-        % and most of them finite. A flat count of >40 wrongly excluded Amphan
-        % (45 steps) and Tauktae (40 steps), which are the two short records.
-        if numel(us) >= 2*16+3 && sum(gd) >= 0.6*numel(us)
-            us = fillmissing(us,'linear','EndValues','nearest');
-            vs = fillmissing(vs,'linear','EndValues','nearest');
-            f_cpd = abs(mean(S.f_tc,'omitnan'))*86400/(2*pi);
-            Fs = 8; fn = Fs/2;
-            [bb,aa] = butter(2,[0.5*f_cpd/fn min(1.5*f_cpd/fn,0.95)],'bandpass');
-            ub = filtfilt(bb,aa,detrend(us)); vb = filtfilt(bb,aa,detrend(vs));
-            hw = 16; r = nan(numel(us),1);          % +/-48 h at 3 h = 33 points
-            for iw = 1+hw : numel(us)-hw
-                idx = iw-hw : iw+hw;
-                if sum(gd(idx)) < 0.75*numel(idx), continue; end
-                uw = detrend(us(idx)); vw = detrend(vs(idx));   % 96-h detrend, as Eq. (6)
-                r(iw) = mean(ub(idx).^2+vb(idx).^2)/mean(uw.^2+vw.^2);
-            end
-            st.NI_share_median = median(r,'omitnan');
-            st.NI_share_n      = sum(isfinite(r));
-        end
-    end
-    st.mean_ILD           = mean(grab(S.ILD_m));
-    st.mean_BLT           = mean(grab(S.BLT_m));
-    st.n_valid_BLT        = sum(isfinite(S.BLT_m));
-    st.barrier_frac       = 100*sum(BLT_flag_barrier)/max(st.n_valid_BLT,1);
-    st.below_ML_frac      = 100*mean(grab(Frac_NIKE_below_MLD));
-    st.mean_penetration   = mean(grab(NIW_Penetration_Frac));
-    st.median_penetration = median(grab(NIW_Penetration_Frac));
-    st.pen_right          = mean(grab(NIW_Penetration_right));
-    st.pen_left           = mean(grab(NIW_Penetration_left));
-    st.mean_windstress    = mean(grab(S.WindStress_Nm2));
-    st.max_windstress     = max(grab(S.WindStress_Nm2));
-    st.WW_signed_kJ       = lastfin(S.WindWork_signed_Jm2)/1000;   % net, end of record
-    st.WW_pos_kJ          = lastfin(S.WindWork_pos_Jm2)/1000;      % gross, end of record
-    st.mean_tau_uI        = mean(grab(S.WindPower_NI_Wm2));
-    st.neg_WP_steps       = sum(WindPower_neg_flag);
-    st.median_spinup_h    = median(grab(WindPower_SpinUpTime_h));
-    st.median_phase_deg   = median(grab(S.phase_tau_uI_deg));
-    st.frac_phase45       = 100*sum(abs(grab(S.phase_tau_uI_deg))<45)/numel(grab(S.phase_tau_uI_deg));
-    st.mean_zeta_over_f   = mean(grab(abs(S.zeta_save)./abs(S.f_tc)));
-    st.mean_strain        = mean(grab(S.strain_rate));
-    st.mean_feff_over_f   = mean(grab(S.f_eff./S.f_tc));
-    st.n_track            = nt;
-    st.n_valid_NIKE       = numel(grab(S.NIKE_coherent_Jm2));
-    st.n_valid_WP         = numel(grab(S.WindPower_NI_Wm2));
-    st.n_valid_phase      = numel(grab(S.phase_tau_uI_deg));
-    st.n_valid_MLD        = numel(grab(S.MLD_m));
-    st.n_valid_Ri         = numel(grab(S.Ri_min_100m));
-    st.n_valid_AR         = numel(grab(S.Asymmetry_Ratio));
-    st.mean_Rmin100       = median(grab(S.Ri_min_100m));
-    st.frac_Ri_subcrit    = 100*sum(grab(S.Ri_min_100m)<0.25)/numel(grab(S.Ri_min_100m));
-    st.mean_Lat           = mean(grab(S.La_t));
-    st.n_valid_Lat        = numel(grab(S.La_t));
-    st.strongLC_frac      = 100*sum(isStrongLC)/max(st.n_valid_Lat,1);
-    st.mean_Rratio        = mean(grab(S.Asymmetry_Ratio));
-    st.median_Rratio      = median(grab(S.Asymmetry_Ratio));
-    st.n_defined_AR       = sum(isfinite(S.Asymmetry_Ratio));
-    st.rightbias_frac     = 100*sum(Asymmetry_Class=="right-bias")/max(st.n_defined_AR,1);
-    st.symmetric_frac     = 100*sum(Asymmetry_Class=="symmetric")/max(st.n_defined_AR,1);
-    st.leftbias_frac      = 100*sum(Asymmetry_Class=="left-bias")/max(st.n_defined_AR,1);
-    st.transitional_frac  = 100*sum(Asymmetry_Class=="transitional")/max(st.n_defined_AR,1);
-    st.phase_sd_deg       = mean(grab(S.phase_sd_deg));
-    st.mean_SST           = mean(grab(S.SST_C));
-    st.mean_OHC_kJcm2     = mean(grab(S.OHC_Jm2))/1e7;
+function x = col(A,k,n), A = double(A);  if size(A,1) ~= n, A = A.'; end, x = A(:,k); end
 
-    %% BUILD POST TABLE
-    Tpost = table( ...
-        S.time_tc, S.lat_tc, S.lon_tc, S.heading_deg_save, ...
-        S.MLD_m, S.ILD_m, S.BLT_m, BLT_flag_barrier, ...
-        S.NIKE_coherent_Jm2, S.NIKE_broadband_Jm2, ...
-        S.NIKE_above_MLD_Jm2, S.NIKE_below_MLD_Jm2, ...
-        Frac_NIKE_below_MLD, NIW_Penetration_Frac, ...
-        S.NIKE_centroid_m, Centroid_MLD_diff_m, Penetration_Efficiency, ...
-        S.NIKE_coherent_right_Jm2, S.NIKE_coherent_left_Jm2, ...
-        S.NIKE_broadband_right_Jm2, S.NIKE_broadband_left_Jm2, ...
-        S.NIKE_deep_right_Jm2, S.NIKE_deep_left_Jm2, ...
-        NIW_Penetration_right, NIW_Penetration_left, ...
-        S.Asymmetry_Ratio, Asymmetry_Class, ...
-        S.Coherence_Ratio, ...
-        S.WindStress_Nm2, S.WindStress_right_Nm2, S.WindStress_left_Nm2, ...
-        S.WindPower_Wm2, S.WindPower_NI_Wm2, ...
-        S.WindPower_right_Wm2, S.WindPower_left_Wm2, ...
-        S.WindWork_signed_Jm2, S.WindWork_pos_Jm2, ...
-        WindPower_SpinUpTime_h, WindPower_neg_flag, ...
-        S.phase_tau_uI_deg, S.uI_amp_surf, S.phase_sd_deg, ...
-        S.f_tc, S.f_eff, S.zeta_save, S.strain_rate, Horiz_wavenumber_perkm, ...
-        S.Ri_Bulk_MLD, S.Ri_min_100m, S.Ri_med_100m, ...
-        S.La_t, isStrongLC, isWeakLC, ...
-        S.SST_C, S.OHC_Jm2, S.Stokes_ms, S.ML_Buoyancy, ...
-        S.Inertial_hr, S.n_cells_used);
+function S = try_load(d,name)
+    S = [];
+    try, S = load(find_file(d,name)); catch, fprintf('%s not found, its rows will be NaN\n',name); end
+end
 
-    Tpost.Properties.VariableNames = { ...
-        'time','lat','lon','heading_deg', ...
-        'MLD_m','ILD_m','BLT_m','has_barrier_layer', ...
-        'NIKE_coherent_Jm2','NIKE_broadband_Jm2', ...
-        'NIKE_above_MLD_Jm2','NIKE_below_MLD_Jm2', ...
-        'Frac_below_MLD_coh','NIW_Penetration_Frac', ...
-        'NIKE_centroid_m','Centroid_MLD_diff_m','Penetration_Efficiency', ...
-        'NIKE_coh_right_Jm2','NIKE_coh_left_Jm2', ...
-        'NIKE_brd_right_Jm2','NIKE_brd_left_Jm2', ...
-        'NIKE_deep_right_Jm2','NIKE_deep_left_Jm2', ...
-        'Penetration_right','Penetration_left', ...
-        'Asymmetry_Ratio','Asymmetry_Class', ...
-        'Coherence_Ratio', ...
-        'WindStress_Nm2','WindStress_right_Nm2','WindStress_left_Nm2', ...
-        'WindPower_total_Wm2','WindPower_NI_Wm2', ...
-        'WindPower_right_Wm2','WindPower_left_Wm2', ...
-        'WindWork_signed_Jm2','WindWork_pos_Jm2', ...
-        'SpinUpTime_h','WindPower_negative', ...
-        'phase_tau_uI_deg','uI_amp_surf_ms','phase_sd_deg', ...
-        'f_tc','f_eff','zeta','strain_rate','k_horiz_perkm', ...
-        'Ri_Bulk_MLD','Ri_min_100m','Ri_med_100m', ...
-        'La_t','isStrongLC','isWeakLC', ...
-        'SST_C','OHC_Jm2','Stokes_ms','ML_Buoyancy', ...
-        'Inertial_hr','n_cells_used'};
-
-    %% SAVE
-    writetable(Tpost, cfg.out_xlsx);
-    save(cfg.out_mat, 'Tpost', 'st', 'z', '-v7.3');
-
-    fprintf('\nsaved: %s\n', cfg.out_xlsx);
-    fprintf('saved: %s\n', cfg.out_mat);
-    fprintf('\n=== %s POST-PROCESSING v7 : COMPLETE ===\n', cfg.name);
-
-
-end   % STORM_LIST loop
-
-fprintf('\n============================================================\n');
-fprintf(' ALL STORMS COMPLETE\n');
-fprintf('============================================================\n');
-
-%% CONFIG
-function cfg = get_post_config(storm_id)
-    switch upper(storm_id)
-        case 'KYARR'
-            cfg.name='KYARR';   cfg.mat_file='KYARR_V17.mat';
-        case 'AMPHAN'
-            cfg.name='AMPHAN';  cfg.mat_file='AMPHAN_V17.mat';
-        case 'FANI'
-            cfg.name='FANI';    cfg.mat_file='FANI_V17.mat';
-        case 'TAUKTAE'
-            cfg.name='TAUKTAE'; cfg.mat_file='TAUKTAE_V17.mat';
-        otherwise
-            error('Unknown STORM_ID: %s', storm_id);
-    end
-    cfg.out_xlsx    = sprintf('%s_POST_V17.xlsx', cfg.name);
-    cfg.out_mat     = sprintf('%s_POST_V17.mat',  cfg.name);
+function f = find_file(d,name)
+    f = fullfile(d,name);  if exist(f,'file'), return; end
+    h = dir(fullfile(d,'**',name));  if isempty(h), error('cannot find %s in %s',name,d); end
+    f = fullfile(h(1).folder,h(1).name);
 end
